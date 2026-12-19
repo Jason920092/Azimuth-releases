@@ -4,6 +4,7 @@
 
     Run (no administrator rights needed; safe to run again: what is already there is kept):
         powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+    or Azimuth-Setup.exe (setup/azimuth-setup.iss, the same script in a wizard),
     or double-click install-windows.bat next to it. In one line, from the public copy:
         powershell -NoProfile -ExecutionPolicy Bypass -Command "$f = Join-Path $env:TEMP 'azimuth-install.ps1'; iwr -useb https://raw.githubusercontent.com/Jason920092/Azimuth-releases/main/install.ps1 -OutFile $f; & $f"
     (Downloaded to a file first, not piped into iex: the file is UTF-8 with BOM for its Chinese
@@ -22,7 +23,9 @@
 
     Environment overrides (all optional):
         AZIMUTH_REPO            only this repository (owner/name), instead of the two above
-        AZIMUTH_TOKEN           token to use (not saved), instead of asking
+        AZIMUTH_TOKEN           token to use instead of asking (saved only with AZIMUTH_SAVE_TOKEN=1)
+        AZIMUTH_SAVE_TOKEN      1: save AZIMUTH_TOKEN for the update check (Azimuth-Setup.exe sets it)
+        AZIMUTH_PAUSE_ON_ERROR  1: wait for Enter before closing on an error; exit code 1 on any error
         AZIMUTH_PRERELEASE      1: take the newest pre-release (beta) even when a stable one exists
         AZIMUTH_NO_SEGMENTATOR  1: skip DentalSegmentator (install later from the Extensions Manager)
         AZIMUTH_NO_SHORTCUTS    1: no desktop / Start menu shortcuts
@@ -405,7 +408,7 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
             New-Shortcut (Join-Path ([Environment]::GetFolderPath('Programs')) 'Azimuth.lnk') $launcher
             Note '已在桌面與開始功能表建立 Azimuth 捷徑。'
         }
-        if ($newToken -and $token) { Save-Token $token; Note '已把 token 加密存好，之後開啟時的更新檢查會用它。' }
+        if ($token -and ($newToken -or $env:AZIMUTH_SAVE_TOKEN -eq '1')) { Save-Token $token; Note '已把 token 加密存好，之後開啟時的更新檢查會用它。' }
 
         Write-Host ''
         Done "完成：Azimuth $v 與 3D Slicer $($info.slicer) 已安裝。雙擊桌面的 Azimuth 開啟。"
@@ -413,5 +416,7 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
         Write-Host ''
         Write-Host "安裝沒有完成：$($_.Exception.Message)" -ForegroundColor Red
         Write-Host '已安裝的部分會保留；問題排除後再執行一次即可。' -ForegroundColor Red
+        if ($env:AZIMUTH_PAUSE_ON_ERROR -eq '1') { Read-Host '按 Enter 關閉這個視窗' | Out-Null }
+        exit 1
     }
 }
