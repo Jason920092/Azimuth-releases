@@ -1,0 +1,417 @@
+﻿<#
+    Azimuth installer for Windows: installs the tested 3D Slicer, the newest Azimuth release,
+    DentalSegmentator and Azimuth's Python packages, and puts Azimuth on the desktop and Start menu.
+
+    Run (no administrator rights needed; safe to run again: what is already there is kept):
+        powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+    or double-click install-windows.bat next to it. In one line, from the public copy:
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "$f = Join-Path $env:TEMP 'azimuth-install.ps1'; iwr -useb https://raw.githubusercontent.com/Jason920092/Azimuth-releases/main/install.ps1 -OutFile $f; & $f"
+    (Downloaded to a file first, not piped into iex: the file is UTF-8 with BOM for its Chinese
+    messages, which Windows PowerShell 5.1 reads correctly only from a file.)
+
+    Where it looks for the release (the three assets tools/build_release.py makes):
+        1. Jason920092/Azimuth-releases (public; no token)
+        2. Jason920092/Azimuth (private): asks once for a read-only fine-grained token, stored with
+           Windows DPAPI in %USERPROFILE%\.azimuth\update.json, where the in-app update reads it.
+
+    What goes where (the same layout as azimuth/apps/update.py):
+        %LOCALAPPDATA%\slicer.org\3D Slicer <x.y.z>\   the Slicer the release was tested on (its JSON's
+                                                       "slicer"), by Slicer's official installer
+                                                       (https://download.slicer.org/install.ps1)
+        %LOCALAPPDATA%\Azimuth\                         Azimuth.exe, current.txt, previous.txt, versions\<v>\
+
+    Environment overrides (all optional):
+        AZIMUTH_REPO            only this repository (owner/name), instead of the two above
+        AZIMUTH_TOKEN           token to use (not saved), instead of asking
+        AZIMUTH_PRERELEASE      1: take the newest pre-release (beta) even when a stable one exists
+        AZIMUTH_NO_SEGMENTATOR  1: skip DentalSegmentator (install later from the Extensions Manager)
+        AZIMUTH_NO_SHORTCUTS    1: no desktop / Start menu shortcuts
+#>
+
+& {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is many times slower with its progress bar
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+
+    $PublicRepo = 'Jason920092/Azimuth-releases'
+    $PrivateRepo = 'Jason920092/Azimuth'
+    $Api = 'https://api.github.com'
+    $SlicerInstaller = 'https://download.slicer.org/install.ps1'
+    $Root = Join-Path $env:LOCALAPPDATA 'Azimuth'
+    $SlicerRoot = Join-Path $env:LOCALAPPDATA 'slicer.org'
+    $Settings = Join-Path $env:USERPROFILE '.azimuth\update.json'
+
+    function Say([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
+    function Note([string]$msg) { Write-Host "    $msg" -ForegroundColor DarkGray }
+    function Done([string]$msg) { Write-Host $msg -ForegroundColor Green }
+
+    # ------------------------------------------------------------------ versions (azimuth/base/version.py)
+    function Get-VersionKey([string]$v) {
+        $m = [regex]::Match($v, '^(\d+)\.(\d+)\.(\d+)(?:(a|b|rc)(\d+))?$')
+        if (-not $m.Success) { return $null }
+        $stage = @{ 'a' = 0; 'b' = 1; 'rc' = 2 }
+        $s = 3; $n = 0
+        if ($m.Groups[4].Success) { $s = $stage[$m.Groups[4].Value]; $n = [int]$m.Groups[5].Value }
+        return '{0:D6}.{1:D6}.{2:D6}.{3}.{4:D6}' -f [int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, $s, $n
+    }
+
+    # ------------------------------------------------------------------ token (Windows DPAPI, as update.py)
+    function Initialize-Dpapi { try { Add-Type -AssemblyName System.Security } catch { } }
+
+    function Read-SavedToken {
+        if (-not (Test-Path -LiteralPath $Settings)) { return $null }
+        try {
+            $entry = Get-Content -LiteralPath $Settings -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($entry.PSObject.Properties['token_dpapi']) {
+                Initialize-Dpapi
+                $bytes = [Security.Cryptography.ProtectedData]::Unprotect(
+                    [Convert]::FromBase64String($entry.token_dpapi), $null, 'CurrentUser')
+                return [Text.Encoding]::UTF8.GetString($bytes)
+            }
+            if ($entry.PSObject.Properties['token']) { return [string]$entry.token }
+        } catch { Note '之前存的 token 讀不出來，請重新貼一次。' }
+        return $null
+    }
+
+    function Save-Token([string]$token) {
+        Initialize-Dpapi
+        $enc = [Security.Cryptography.ProtectedData]::Protect(
+            [Text.Encoding]::UTF8.GetBytes($token.Trim()), $null, 'CurrentUser')
+        New-Item -ItemType Directory -Force -Path (Split-Path $Settings) | Out-Null
+        $json = '{"token_dpapi": "' + [Convert]::ToBase64String($enc) + '"}'
+        [IO.File]::WriteAllText($Settings, $json, (New-Object Text.UTF8Encoding $false))
+    }
+
+    function Read-TokenFromUser {
+        Write-Host ''
+        Write-Host '第一次安裝要貼一組 Azimuth 的 token（之後開啟 Azimuth 檢查更新也用它）。' -ForegroundColor Yellow
+        Write-Host '  token 請向提供 Azimuth 給你的人索取。'
+        Write-Host "  （repo 擁有者自己產生：GitHub → Settings → Developer settings → Fine-grained tokens，只選 ${PrivateRepo}，Contents 選 Read-only）"
+        Write-Host ''
+        $secure = Read-Host '貼上 token（畫面不會顯示）' -AsSecureString
+        $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { return ([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)).Trim() }
+        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+    }
+
+    # ------------------------------------------------------------------ GitHub
+    function Get-Status($err) {
+        try { return [int]$err.Exception.Response.StatusCode } catch { return 0 }
+    }
+
+    function Get-Releases([string]$repo, [string]$token) {
+        $h = @{ 'Accept' = 'application/vnd.github+json'; 'User-Agent' = 'azimuth-installer'; 'X-GitHub-Api-Version' = '2022-11-28' }
+        if ($token) { $h['Authorization'] = "Bearer $token" }
+        # Windows PowerShell 5.1 writes a JSON array as one object: assign, then return enumerates it
+        $list = Invoke-RestMethod -Uri "$Api/repos/$repo/releases?per_page=30" -Headers $h -UseBasicParsing
+        return $list
+    }
+
+    # The newest installable release: has its JSON and zip; stable before pre-release unless asked.
+    function Select-Release($releases) {
+        $ok = @()
+        foreach ($r in $releases) {
+            if ($r.draft) { continue }
+            $v = ([string]$r.tag_name).TrimStart('v')
+            $key = Get-VersionKey $v
+            if (-not $key) { continue }
+            $names = @($r.assets | ForEach-Object { $_.name })
+            if ($names -notcontains "Azimuth-$v.json") { continue }
+            $ok += [pscustomobject]@{ Version = $v; Key = $key; Pre = [bool]$r.prerelease; Release = $r }
+        }
+        if ($ok.Count -eq 0) { return $null }
+        $stable = @($ok | Where-Object { -not $_.Pre })
+        $pool = if ($stable.Count -gt 0 -and $env:AZIMUTH_PRERELEASE -ne '1') { $stable } else { $ok }
+        return ($pool | Sort-Object Key -Descending | Select-Object -First 1)
+    }
+
+    # Download one release asset. With a token: the API URL, whose redirect to GitHub's file storage
+    # is followed without the token (the storage rejects it), as update.py does.
+    function Save-Asset($asset, [string]$out, [string]$token) {
+        if (-not $token) {
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $out -UseBasicParsing -Headers @{ 'User-Agent' = 'azimuth-installer' }
+            return
+        }
+        $req = [Net.HttpWebRequest]::Create([string]$asset.url)
+        $req.AllowAutoRedirect = $false
+        $req.Accept = 'application/octet-stream'
+        $req.UserAgent = 'azimuth-installer'
+        $req.Headers['Authorization'] = "Bearer $token"
+        $resp = $req.GetResponse()
+        try {
+            $code = [int]$resp.StatusCode
+            if ($code -ge 300 -and $code -lt 400) {
+                $location = [string]$resp.Headers['Location']
+            } else {
+                $location = $null
+                $fs = [IO.File]::Create($out)
+                try { $resp.GetResponseStream().CopyTo($fs) } finally { $fs.Dispose() }
+            }
+        } finally { $resp.Dispose() }
+        if ($location) {
+            Invoke-WebRequest -Uri $location -OutFile $out -UseBasicParsing -Headers @{ 'User-Agent' = 'azimuth-installer' }
+        }
+    }
+
+    function Get-Sha256([string]$path) { return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower() }
+
+    # ------------------------------------------------------------------ install the package (update.py install)
+    function Install-Package([string]$zip, $info) {
+        $v = [string]$info.version
+        $versions = Join-Path $Root 'versions'
+        $final = Join-Path $versions $v
+        $partial = Join-Path $versions "$v.partial"
+        $unpack = Join-Path $env:TEMP ('azimuth-unpack-' + [guid]::NewGuid().ToString('N'))
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $versions | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            foreach ($e in $z.Entries) {
+                $name = $e.FullName.Replace('\', '/')
+                if (-not $name.StartsWith('Azimuth/') -or ($name.Split('/') -contains '..') -or $name.Contains(':')) {
+                    throw "安裝包結構不正確：$name"
+                }
+            }
+        } finally { $z.Dispose() }
+        try {
+            [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpack)
+            Move-Item -LiteralPath (Join-Path $unpack 'Azimuth') -Destination $partial
+            Say '驗證每個檔案'
+            foreach ($line in [IO.File]::ReadAllLines((Join-Path $partial 'MANIFEST.sha256'), [Text.Encoding]::UTF8)) {
+                if (-not $line) { continue }
+                $i = $line.IndexOf('  ')
+                $digest = $line.Substring(0, $i); $rel = $line.Substring($i + 2)
+                $p = Join-Path $partial ($rel.Replace('/', '\'))
+                if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Sha256 $p) -ne $digest) {
+                    throw "安裝包檔案驗證失敗：$rel"
+                }
+            }
+            $built = (([IO.File]::ReadAllLines((Join-Path $partial 'VERSION')))[0] -split '\+')[0]
+            if ($built -ne $v) { throw "安裝包內的版本 $built 與發行資訊 $v 不符" }
+        } catch {
+            if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force -ErrorAction SilentlyContinue }
+            throw
+        } finally {
+            if (Test-Path -LiteralPath $unpack) { Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        if (Test-Path -LiteralPath $final) { Remove-Item -LiteralPath $final -Recurse -Force }
+        Move-Item -LiteralPath $partial -Destination $final
+        $exe = Join-Path $final 'Azimuth.exe'
+        if (Test-Path -LiteralPath $exe) {
+            try { Copy-Item -LiteralPath $exe -Destination (Join-Path $Root 'Azimuth.exe') -Force }
+            catch { Note 'Azimuth.exe 正在使用中，沿用舊的啟動程式（它也會開新版）。' }
+        }
+        Set-Current $v
+    }
+
+    function Set-Current([string]$v) {
+        $cur = Join-Path $Root 'current.txt'
+        $utf8 = New-Object Text.UTF8Encoding $false
+        if (Test-Path -LiteralPath $cur) {
+            $old = ([IO.File]::ReadAllText($cur)).Trim()
+            if ($old -and $old -ne $v) { [IO.File]::WriteAllText((Join-Path $Root 'previous.txt'), "$old`n", $utf8) }
+        }
+        $tmp = "$cur.tmp"
+        [IO.File]::WriteAllText($tmp, "$v`n", $utf8)
+        Move-Item -LiteralPath $tmp -Destination $cur -Force
+    }
+
+    # ------------------------------------------------------------------ 3D Slicer (official installer)
+    function Install-Slicer([string]$version) {
+        $dir = Join-Path $SlicerRoot "3D Slicer $version"
+        $exe = Join-Path $dir 'Slicer.exe'
+        if (Test-Path -LiteralPath $exe) { Say "3D Slicer $version 已安裝"; return $exe }
+        if ($dir -match '[^\x20-\x7E]') {
+            throw ("Slicer 的安裝路徑只能有英文字元，這台電腦的使用者資料夾含中文：$dir`n" +
+                   '請用英文名稱的 Windows 帳號安裝，或手動把 3D Slicer ' + $version + ' 裝到 ' + $dir)
+        }
+        Say "下載並安裝 3D Slicer ${version}（官方安裝程式，約 250 MB，會核對 SHA-512）"
+        $script = Join-Path $env:TEMP ('slicer-install-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        Invoke-WebRequest -Uri $SlicerInstaller -OutFile $script -UseBasicParsing
+        $saved = @{}
+        $vars = @{ SLICER_VERSION = $version; SLICER_INSTALL_DIR = $dir; SLICER_NONINTERACTIVE = '1'; SLICER_IF_EXISTING = 'reinstall' }
+        foreach ($k in $vars.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $vars[$k]) }
+        try {
+            $hostExe = (Get-Process -Id $PID).Path
+            $p = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"") -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "3D Slicer 官方安裝程式失敗（代碼 $($p.ExitCode)）" }
+        } finally {
+            foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+            Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path -LiteralPath $exe)) { throw "安裝後找不到 $exe" }
+        return $exe
+    }
+
+    # ------------------------------------------------------------------ Azimuth's packages and DentalSegmentator
+    # BEGIN slicer-setup (the same Python in install.sh; tests/test_installer.py checks they match)
+    $SetupPy = @'
+"""Run by the Azimuth installer inside 3D Slicer (--no-main-window --exit-after-startup)."""
+import json
+import os
+import sys
+
+import slicer
+
+app = os.environ["AZIMUTH_SETUP_APP"]
+out = {}
+try:
+    sys.path.insert(0, os.path.join(app, "slicer", "Azimuth"))
+    from AzimuthLib import deps
+
+    out["deps"] = "ok" if deps.ensure_dependencies(prompt=False) else "failed"
+except Exception as e:  # noqa: BLE001 - reported to the installer, which tells the clinician
+    out["deps"] = f"failed: {e}"
+if os.environ.get("AZIMUTH_SETUP_SEGMENTATOR", "1") == "1":
+    try:
+        em = slicer.app.extensionsManagerModel()
+        em.interactive = False
+        if em.isExtensionInstalled("DentalSegmentator"):
+            out["segmentator"] = "already"
+        else:
+            em.updateExtensionsMetadataFromServer(True, True)
+            ok = em.downloadAndInstallExtensionByName("DentalSegmentator", True, True)
+            out["segmentator"] = "installed" if ok else "failed"
+    except Exception as e:  # noqa: BLE001
+        out["segmentator"] = f"failed: {e}"
+with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
+    json.dump(out, f)
+'@
+    # END slicer-setup
+
+    function Invoke-SlicerSetup([string]$slicerExe, [string]$app) {
+        $what = if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { '' } else { '與 DentalSegmentator 擴充' }
+        Say ('安裝 Azimuth 需要的 Python 套件' + $what)
+        Note '第一次約需幾分鐘，畫面上不會有視窗。'
+        $py = Join-Path $env:TEMP ('azimuth-setup-' + [guid]::NewGuid().ToString('N') + '.py')
+        $result = "$py.json"
+        [IO.File]::WriteAllText($py, $SetupPy, (New-Object Text.UTF8Encoding $false))
+        $env:AZIMUTH_SETUP_APP = $app
+        $env:AZIMUTH_SETUP_RESULT = $result
+        $env:AZIMUTH_SETUP_SEGMENTATOR = $(if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { '0' } else { '1' })
+        try {
+            Start-Process -FilePath $slicerExe -ArgumentList @('--no-splash', '--no-main-window', '--exit-after-startup', '--python-script', "`"$py`"") -Wait | Out-Null
+            if (-not (Test-Path -LiteralPath $result)) {
+                Write-Warning '沒有完成套件安裝；第一次開 Azimuth 時會再問一次。'
+                return
+            }
+            $r = Get-Content -LiteralPath $result -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($r.deps -ne 'ok') { Write-Warning "Python 套件沒裝好（$($r.deps)）；第一次開 Azimuth 時會再問一次。" }
+            if ($r.PSObject.Properties['segmentator']) {
+                switch -Wildcard ($r.segmentator) {
+                    'installed' { Note 'DentalSegmentator 已安裝；第一次自動分割時會再下載 PyTorch 與模型（較久）。' }
+                    'already' { Note 'DentalSegmentator 已安裝過。' }
+                    default { Write-Warning "DentalSegmentator 沒裝好（$($r.segmentator)）；可之後在 Slicer 的 Extensions Manager 安裝。" }
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath $py, $result -Force -ErrorAction SilentlyContinue
+            Remove-Item Env:AZIMUTH_SETUP_APP, Env:AZIMUTH_SETUP_RESULT, Env:AZIMUTH_SETUP_SEGMENTATOR -ErrorAction SilentlyContinue
+        }
+    }
+
+    function New-Shortcut([string]$path, [string]$target) {
+        $sh = New-Object -ComObject WScript.Shell
+        $lnk = $sh.CreateShortcut($path)
+        $lnk.TargetPath = $target
+        $lnk.WorkingDirectory = Split-Path $target
+        $lnk.IconLocation = "$target,0"
+        $lnk.Description = 'Azimuth — Implant Planning'
+        $lnk.Save()
+    }
+
+    # ------------------------------------------------------------------ main
+    try {
+        if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) { throw '這個安裝程式只支援 64 位元 Windows；Mac 請用 install.sh。' }
+        Write-Host ''
+        Write-Host 'Azimuth — Implant Planning 安裝程式' -ForegroundColor White
+        Write-Host ''
+
+        # 1. find the release
+        Say '尋找最新版 Azimuth'
+        $repos = if ($env:AZIMUTH_REPO) { @($env:AZIMUTH_REPO) } else { @($PublicRepo, $PrivateRepo) }
+        $pick = $null; $token = $null; $newToken = $false
+        foreach ($repo in $repos) {
+            try {
+                $pick = Select-Release (Get-Releases $repo $env:AZIMUTH_TOKEN)
+                if ($pick) { $token = $env:AZIMUTH_TOKEN; break }
+            } catch {
+                $code = Get-Status $_
+                if ($code -notin @(401, 403, 404)) { throw "連不到 GitHub（$($_.Exception.Message)）：請確認網路" }
+                if ($repo -eq $PublicRepo -and -not $env:AZIMUTH_REPO) { continue }  # public repo not there (yet)
+                $token = $env:AZIMUTH_TOKEN
+                if (-not $token) { $token = Read-SavedToken }
+                if (-not $token) { $token = Read-TokenFromUser; $newToken = $true }
+                try { $pick = Select-Release (Get-Releases $repo $token) }
+                catch {
+                    if ($env:AZIMUTH_TOKEN -or $newToken) { throw 'GitHub 拒絕存取：token 無效、過期，或沒有這個 repo 的讀取權限。' }
+                    Note '之前存的 token 已失效（過期或被撤銷），請貼一組新的。'  # one try with a new token
+                    $token = Read-TokenFromUser; $newToken = $true
+                    try { $pick = Select-Release (Get-Releases $repo $token) }
+                    catch { throw 'GitHub 拒絕存取：token 無效、過期，或沒有這個 repo 的讀取權限。' }
+                }
+                if ($pick) { break }
+            }
+        }
+        if (-not $pick) { throw '還沒有可安裝的 Azimuth 發行版本（GitHub Releases 是空的）。' }
+        $v = $pick.Version
+        $beta = if ($pick.Pre) { '（beta）' } else { '' }
+        Note "Azimuth $v${beta}，來自 $repo"
+
+        $assets = @{}
+        foreach ($a in $pick.Release.assets) { $assets[$a.name] = $a }
+        $tmp = Join-Path $env:TEMP ('azimuth-dl-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        try {
+            $jsonPath = Join-Path $tmp "Azimuth-$v.json"
+            Save-Asset $assets["Azimuth-$v.json"] $jsonPath $token
+            $info = Get-Content -LiteralPath $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ([string]$info.version -ne $v) { throw "版本資訊檔與版號不符（$($info.version) ≠ ${v}）" }
+
+            # 2. 3D Slicer
+            $slicerExe = Install-Slicer ([string]$info.slicer)
+
+            # 3. Azimuth (kept when this version is already installed and intact)
+            $final = Join-Path $Root "versions\$v"
+            $cur = Join-Path $Root 'current.txt'
+            $have = (Test-Path -LiteralPath (Join-Path $final 'MANIFEST.sha256')) -and (Test-Path -LiteralPath $cur) -and
+                    (([IO.File]::ReadAllText($cur)).Trim() -eq $v) -and (Test-Path -LiteralPath (Join-Path $Root 'Azimuth.exe'))
+            if ($have) {
+                Say "Azimuth $v 已安裝"
+            } else {
+                if (-not $assets.ContainsKey([string]$info.zip)) { throw "發行版本缺少安裝包 $($info.zip)" }
+                Say ("下載 Azimuth ${v}（{0:N0} MB）" -f ([double]$info.size / 1MB))
+                $zip = Join-Path $tmp ([string]$info.zip)
+                Save-Asset $assets[[string]$info.zip] $zip $token
+                Say '驗證下載檔'
+                if ((Get-Sha256 $zip) -ne ([string]$info.sha256).ToLower()) { throw '下載檔的 SHA-256 與發行資訊不符：檔案損毀或被更改，未安裝' }
+                Say "安裝到 $Root"
+                Install-Package $zip $info
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # 4. Python packages, DentalSegmentator
+        Invoke-SlicerSetup $slicerExe (Join-Path $Root "versions\$v")
+
+        # 5. shortcuts, token
+        $launcher = Join-Path $Root 'Azimuth.exe'
+        if ($env:AZIMUTH_NO_SHORTCUTS -ne '1') {
+            New-Shortcut (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Azimuth.lnk') $launcher
+            New-Shortcut (Join-Path ([Environment]::GetFolderPath('Programs')) 'Azimuth.lnk') $launcher
+            Note '已在桌面與開始功能表建立 Azimuth 捷徑。'
+        }
+        if ($newToken -and $token) { Save-Token $token; Note '已把 token 加密存好，之後開啟時的更新檢查會用它。' }
+
+        Write-Host ''
+        Done "完成：Azimuth $v 與 3D Slicer $($info.slicer) 已安裝。雙擊桌面的 Azimuth 開啟。"
+    } catch {
+        Write-Host ''
+        Write-Host "安裝沒有完成：$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host '已安裝的部分會保留；問題排除後再執行一次即可。' -ForegroundColor Red
+    }
+}
