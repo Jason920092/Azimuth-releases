@@ -76,4 +76,4 @@ curl -fsSL https://raw.githubusercontent.com/Jason920092/Azimuth-releases/main/i
 | `install-windows.bat` | 下載整個資料夾後，雙擊它就會執行 `install.ps1` |
 | `install.sh` | Mac 安裝程式（實驗性） |
 
-這裡的檔案由 Azimuth 的開發端自動同步，請不要直接在這裡修改。
+這裡的檔案由 Azimuth 的開發端自動同步。
