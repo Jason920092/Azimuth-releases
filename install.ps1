@@ -163,6 +163,21 @@
     function Get-Sha256([string]$path) { return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower() }
 
     # ------------------------------------------------------------------ install the package (update.py install)
+    # 0.8.0b4 and earlier kept the cases in versions\<v>\cases: moved out before that folder is replaced
+    # (azimuth/model/caselocation.py); an error here stops the installation with nothing deleted
+    function Move-CasesOut([string]$folder) {
+        $cases = Join-Path $folder 'cases'
+        if (-not (Test-Path -LiteralPath $cases)) { return }
+        $dest = Join-Path $env:USERPROFILE 'Azimuth Cases'
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        foreach ($item in @(Get-ChildItem -LiteralPath $cases -Force)) {
+            $to = Join-Path $dest $item.Name; $k = 2
+            while (Test-Path -LiteralPath $to) { $to = Join-Path $dest "$($item.Name)-$k"; $k++ }
+            Move-Item -LiteralPath $item.FullName -Destination $to -ErrorAction Stop
+            Note "病例已搬到 $to"
+        }
+    }
+
     function Install-Package([string]$zip, $info) {
         $v = [string]$info.version
         $versions = Join-Path $Root 'versions'
@@ -202,7 +217,10 @@
         } finally {
             if (Test-Path -LiteralPath $unpack) { Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue }
         }
-        if (Test-Path -LiteralPath $final) { Remove-Item -LiteralPath $final -Recurse -Force }
+        if (Test-Path -LiteralPath $final) {
+            Move-CasesOut $final
+            Remove-Item -LiteralPath $final -Recurse -Force
+        }
         Move-Item -LiteralPath $partial -Destination $final
         $exe = Join-Path $final 'Azimuth.exe'
         if (Test-Path -LiteralPath $exe) {

@@ -136,6 +136,19 @@ save_token() {
 }
 
 # ------------------------------------------------------------------ install the package (update.py install)
+# 0.8.0b4 and earlier kept the cases in versions/<v>/cases (azimuth/model/caselocation.py)
+move_cases_out() {  # move_cases_out VERSION-DIR: fails when one cannot be moved
+  local dest="$HOME/Azimuth Cases" item to k
+  [ -d "$1/cases" ] || return 0
+  mkdir -p "$dest" || return 1
+  while IFS= read -r -d '' item; do
+    to="$dest/$(basename "$item")"; k=2
+    while [ -e "$to" ]; do to="$dest/$(basename "$item")-$k"; k=$((k + 1)); done
+    mv "$item" "$to" || return 1
+    note "病例已搬到 $to"
+  done < <(find "$1/cases" -mindepth 1 -maxdepth 1 -print0)
+}
+
 install_package() {  # install_package ZIP VERSION
   local zip="$1" v="$2" versions="$ROOT/versions" partial unpack
   partial="$versions/$v.partial"
@@ -158,6 +171,9 @@ install_package() {  # install_package ZIP VERSION
   done <"$partial/MANIFEST.sha256"
   local built; built="$(head -n1 "$partial/VERSION")"; built="${built%%+*}"
   [ "$built" = "$v" ] || { rm -rf "$partial"; fail "安裝包內的版本 $built 與發行資訊 $v 不符"; }
+  if [ -d "$versions/$v" ]; then
+    move_cases_out "$versions/$v" || { rm -rf "$partial"; fail "$versions/$v 裡有病例搬不出來，未安裝"; }
+  fi
   rm -rf "${versions:?}/$v"
   mv "$partial" "$versions/$v"
   local old=""
