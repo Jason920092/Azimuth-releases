@@ -9,7 +9,7 @@
 - **一台 Windows 10 或 11 的電腦**（64 位元）。不需要系統管理員權限。
 - **你的 token：** 請向提供 Azimuth 給你的人索取。每個人有自己的一組，請不要轉給別人。
 - **網路：** 第一次安裝要下載好幾百 MB 的檔案；有 NVIDIA 顯示卡、又選擇一起安裝自動分割時，再多約 2–3 GB（硬碟請留 10 GB 以上）。請在穩定的網路下進行。
-- **顯示卡（選配）：** 有 NVIDIA 顯示卡，自動分割會快很多；沒有也能用。
+- **顯示卡（選配）：** 自動分割需要 NVIDIA 顯示卡。沒有也能使用 Azimuth：會自動改用閾值分出骨頭和牙齒，但沒有下顎神經管，準確度也比較低。
 
 ## 2. 安裝（Windows）
 
@@ -69,7 +69,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$f = Join-Path $env:TEMP
 curl -fsSL https://raw.githubusercontent.com/Jason920092/Azimuth-releases/main/install.sh | bash
 ```
 
-裝好後，從「應用程式」裡的 **Azimuth** 開啟。Mac 沒有 NVIDIA 顯示卡，自動分割只能用電腦本身慢慢算，或改用閾值；PDF 報表可能無法產生（HTML 報表可以）。第一次試裝時，請把終端機上的文字全部留下來，出問題時才好修。
+裝好後，從「應用程式」裡的 **Azimuth** 開啟。Mac 沒有 NVIDIA 顯示卡，會自動改用閾值分出骨頭和牙齒；PDF 報表可能無法產生（HTML 報表可以）。第一次試裝時，請把終端機上的文字全部留下來，出問題時才好修。
 
 ## 7. 這裡的檔案
 

@@ -20,7 +20,7 @@
 #   ~/.local/share/Azimuth/                       current.txt, previous.txt, versions/<v>/
 #   ~/Applications/Azimuth.app                    opens versions/<current.txt> in that Slicer
 #
-# On a Mac: no NVIDIA graphics, so automatic segmentation runs on the CPU (much slower) or is
+# On a Mac: no NVIDIA graphics, so automatic segmentation does not run and is
 # replaced by a threshold; the PDF report needs a PDF engine the Windows package bundles (the
 # HTML report works). Azimuth is tested on Windows only.
 #
@@ -234,7 +234,7 @@ slicer_setup() {  # slicer_setup SLICER-EXE APP-DIR
     [ "$deps" = "ok" ] || warn "Python 套件沒裝好（$deps）；第一次開 Azimuth 時會再問一次。"
     case "$segr" in
       "") ;;
-      installed) note "DentalSegmentator 已安裝；Mac 沒有 NVIDIA 顯示卡，自動分割會改用 CPU（很慢）或閾值。" ;;
+      installed) note "DentalSegmentator 已安裝；Mac 沒有 NVIDIA 顯示卡，不能自動分割，請改用閾值，或開啟在有顯示卡的電腦分割過的病例。" ;;
       already) note "DentalSegmentator 已安裝過。" ;;
       *) warn "DentalSegmentator 沒裝好（$segr）；可之後在 Slicer 的 Extensions Manager 安裝。" ;;
     esac

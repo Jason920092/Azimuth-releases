@@ -331,13 +331,14 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
         }
         $result = Join-Path $env:TEMP ('azimuth-seg-' + [guid]::NewGuid().ToString('N') + '.json')
         try {
-            Say '檢查顯示卡，安裝對應的 PyTorch（有 NVIDIA 顯示卡時約 2–3 GB，請耐心等）'
+            Say '檢查顯示卡，安裝對應的 PyTorch（約 2–3 GB，請耐心等；沒有 NVIDIA 顯示卡時不下載）'
             # Start-Process, not &: the console stays pip's, so its download progress shows
             Start-Process -FilePath $python -ArgumentList @("`"$gpu`"", 'install', '--json', "`"$result`"") -Wait -NoNewWindow
             if (-not (Test-Path -LiteralPath $result)) { throw '顯示卡檢查沒有完成' }
             $r = Get-Content -LiteralPath $result -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($r.gpu) { Note "顯示卡：$($r.gpu)（驅動程式 $($r.driver)）" }
-            if ($r.status -eq 'ok' -or $r.status -eq 'cpu') { Note $r.message }
+            if ($r.status -eq 'none') { Note $r.message; return }  # no NVIDIA card: nothing more to install
+            if ($r.status -eq 'ok') { Note $r.message }
             else {
                 Write-Warning $r.message
                 Note '處理好後，在 Azimuth 的「影像確認 → 牙齒、骨與神經管分割」按「檢查並修復顯示卡分割」，或再執行一次安裝程式。'
@@ -446,7 +447,7 @@ namespace AzimuthInstall {
         $withTorch = $env:AZIMUTH_TORCH
         if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { $withTorch = '0' }
         if ($withTorch -notin @('0', '1')) {
-            Write-Host '自動分割牙齒、骨頭與下顎神經管需要 PyTorch（有 NVIDIA 顯示卡時要多下載約 2–3 GB）。'
+            Write-Host '自動分割牙齒、骨頭與下顎神經管需要 NVIDIA 顯示卡與 PyTorch（多下載約 2–3 GB；沒有這種顯示卡時會自動略過）。'
             $answer = Read-Host '現在一起安裝嗎？直接按 Enter＝現在裝，輸入 N＝稍後（第一次自動分割時才下載）'
             $withTorch = $(if ($answer -match '^\s*[nN]') { '0' } else { '1' })
         }
