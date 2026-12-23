@@ -28,6 +28,8 @@
         AZIMUTH_PAUSE_ON_ERROR  1: wait for Enter before closing on an error; exit code 1 on any error
         AZIMUTH_PRERELEASE      1: take the newest pre-release (beta) even when a stable one exists
         AZIMUTH_NO_SEGMENTATOR  1: skip DentalSegmentator (install later from the Extensions Manager)
+        AZIMUTH_TORCH           1: install PyTorch, nnU-Net and the model now, 0: at the first
+                                segmentation; not set: asks (Azimuth-Setup.exe asks in its wizard)
         AZIMUTH_NO_SHORTCUTS    1: no desktop / Start menu shortcuts
 #>
 
@@ -305,7 +307,7 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
             if ($r.deps -ne 'ok') { Write-Warning "Python 套件沒裝好（$($r.deps)）；第一次開 Azimuth 時會再問一次。" }
             if ($r.PSObject.Properties['segmentator']) {
                 switch -Wildcard ($r.segmentator) {
-                    'installed' { Note 'DentalSegmentator 已安裝；第一次自動分割時會再下載 PyTorch 與模型（較久）。' }
+                    'installed' { Note 'DentalSegmentator 已安裝。' }
                     'already' { Note 'DentalSegmentator 已安裝過。' }
                     default { Write-Warning "DentalSegmentator 沒裝好（$($r.segmentator)）；可之後在 Slicer 的 Extensions Manager 安裝。" }
                 }
@@ -316,6 +318,111 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
         }
     }
 
+    # ------------------------------------------------------------------ PyTorch for this graphics card, nnU-Net, model
+    # The choice is made by the installed Azimuth (AzimuthLib/gpusetup.py), as in 「檢查並修復顯示卡分割」.
+    # Never stops the installation: Azimuth works without it.
+    function Install-Segmentation([string]$slicerExe, [string]$app) {
+        $lib = Join-Path $app 'slicer\Azimuth\AzimuthLib'
+        $gpu = Join-Path $lib 'gpusetup.py'
+        $python = Join-Path (Split-Path $slicerExe) 'bin\PythonSlicer.exe'
+        if (-not (Test-Path -LiteralPath $gpu)) {  # a release from before gpusetup.py
+            Note '這個版本的 Azimuth 會在第一次自動分割時下載 PyTorch 與模型（較久）。'
+            return
+        }
+        $result = Join-Path $env:TEMP ('azimuth-seg-' + [guid]::NewGuid().ToString('N') + '.json')
+        try {
+            Say '檢查顯示卡，安裝對應的 PyTorch（有 NVIDIA 顯示卡時約 2–3 GB，請耐心等）'
+            # Start-Process, not &: the console stays pip's, so its download progress shows
+            Start-Process -FilePath $python -ArgumentList @("`"$gpu`"", 'install', '--json', "`"$result`"") -Wait -NoNewWindow
+            if (-not (Test-Path -LiteralPath $result)) { throw '顯示卡檢查沒有完成' }
+            $r = Get-Content -LiteralPath $result -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($r.gpu) { Note "顯示卡：$($r.gpu)（驅動程式 $($r.driver)）" }
+            if ($r.status -eq 'ok' -or $r.status -eq 'cpu') { Note $r.message }
+            else {
+                Write-Warning $r.message
+                Note '處理好後，在 Azimuth 的「影像確認 → 牙齒、骨與神經管分割」按「檢查並修復顯示卡分割」，或再執行一次安裝程式。'
+                return
+            }
+            Remove-Item -LiteralPath $result -Force
+
+            Say '安裝 nnU-Net 並下載分割模型'
+            Note '約需幾分鐘，畫面上不會有視窗。'
+            $env:AZIMUTH_SETUP_RESULT = $result
+            Start-Process -FilePath $slicerExe -ArgumentList @('--no-splash', '--no-main-window', '--exit-after-startup',
+                '--python-script', "`"$(Join-Path $lib 'segsetup.py')`"") -Wait | Out-Null
+            if (-not (Test-Path -LiteralPath $result)) { throw '分割模型安裝沒有完成' }
+            $r = Get-Content -LiteralPath $result -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($r.segmentation -ne 'ok') { throw $r.segmentation }
+            Note '自動分割已準備好。'
+        } catch {
+            Write-Warning "自動分割的套件沒有裝完（$($_.Exception.Message)）；第一次自動分割時會再安裝。"
+        } finally {
+            Remove-Item -LiteralPath $result -Force -ErrorAction SilentlyContinue
+            Remove-Item Env:AZIMUTH_SETUP_RESULT -ErrorAction SilentlyContinue
+        }
+    }
+
+    # BEGIN shortcut-id (run by tests/test_taskbar.py on Windows)
+    # The taskbar groups the shortcut with the Azimuth window, and shows its icon, when both have the
+    # same application ID (AzimuthLib/ui/taskbar.py APP_ID). WScript.Shell cannot set it.
+    function Set-ShortcutAppId([string]$path, [string]$appId) {
+        if (-not ('AzimuthInstall.ShortcutId' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+namespace AzimuthInstall {
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct PropertyKey { public Guid fmtid; public uint pid; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PropVariant { public ushort vt; public ushort r1, r2, r3; public IntPtr p; public IntPtr p2; }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        void GetCount(out uint n);
+        void GetAt(uint i, out PropertyKey key);
+        void GetValue(ref PropertyKey key, out PropVariant value);
+        void SetValue(ref PropertyKey key, ref PropVariant value);
+        void Commit();
+    }
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLink { }
+    public static class ShortcutId {
+        static PropertyKey Key() {
+            var k = new PropertyKey();
+            k.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"); k.pid = 5;
+            return k;
+        }
+        public static void Set(string path, string id) {
+            object link = new ShellLink();
+            ((IPersistFile)link).Load(path, 2);  // STGM_READWRITE
+            var key = Key();
+            var v = new PropVariant();
+            v.vt = 31; v.p = Marshal.StringToCoTaskMemUni(id);  // VT_LPWSTR
+            try {
+                ((IPropertyStore)link).SetValue(ref key, ref v);
+                ((IPropertyStore)link).Commit();
+            } finally { Marshal.FreeCoTaskMem(v.p); }
+            ((IPersistFile)link).Save(path, true);
+            Marshal.ReleaseComObject(link);
+        }
+        public static string Get(string path) {
+            object link = new ShellLink();
+            ((IPersistFile)link).Load(path, 0);
+            var key = Key();
+            PropVariant v;
+            ((IPropertyStore)link).GetValue(ref key, out v);
+            string id = v.vt == 31 ? Marshal.PtrToStringUni(v.p) : null;
+            if (v.vt == 31) Marshal.FreeCoTaskMem(v.p);
+            Marshal.ReleaseComObject(link);
+            return id;
+        }
+    }
+}
+'@
+        }
+        [AzimuthInstall.ShortcutId]::Set($path, $appId)
+    }
+    # END shortcut-id
+
     function New-Shortcut([string]$path, [string]$target) {
         $sh = New-Object -ComObject WScript.Shell
         $lnk = $sh.CreateShortcut($path)
@@ -324,6 +431,8 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
         $lnk.IconLocation = "$target,0"
         $lnk.Description = 'Azimuth — Implant Planning'
         $lnk.Save()
+        try { Set-ShortcutAppId $path 'JiaYouWu.Azimuth' }
+        catch { Note "捷徑已建立，但工作列可能會把它和 Slicer 分開顯示（$($_.Exception.Message)）" }
     }
 
     # ------------------------------------------------------------------ main
@@ -332,6 +441,15 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
         Write-Host ''
         Write-Host 'Azimuth — Implant Planning 安裝程式' -ForegroundColor White
         Write-Host ''
+
+        # PyTorch now or later: asked first, so the rest runs without anyone watching
+        $withTorch = $env:AZIMUTH_TORCH
+        if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { $withTorch = '0' }
+        if ($withTorch -notin @('0', '1')) {
+            Write-Host '自動分割牙齒、骨頭與下顎神經管需要 PyTorch（有 NVIDIA 顯示卡時要多下載約 2–3 GB）。'
+            $answer = Read-Host '現在一起安裝嗎？直接按 Enter＝現在裝，輸入 N＝稍後（第一次自動分割時才下載）'
+            $withTorch = $(if ($answer -match '^\s*[nN]') { '0' } else { '1' })
+        }
 
         # 1. find the release
         Say '尋找最新版 Azimuth'
@@ -400,6 +518,9 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
 
         # 4. Python packages, DentalSegmentator
         Invoke-SlicerSetup $slicerExe (Join-Path $Root "versions\$v")
+
+        if ($withTorch -eq '1') { Install-Segmentation $slicerExe (Join-Path $Root "versions\$v") }
+        elseif ($env:AZIMUTH_NO_SEGMENTATOR -ne '1') { Note '第一次自動分割時會再下載 PyTorch 與模型（較久）。' }
 
         # 5. shortcuts, token
         $launcher = Join-Path $Root 'Azimuth.exe'
