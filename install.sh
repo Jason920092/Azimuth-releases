@@ -20,15 +20,19 @@
 #   ~/.local/share/Azimuth/                       current.txt, previous.txt, versions/<v>/
 #   ~/Applications/Azimuth.app                    opens versions/<current.txt> in that Slicer
 #
-# On a Mac: no NVIDIA graphics, so automatic segmentation does not run and is
-# replaced by a threshold; the PDF report needs a PDF engine the Windows package bundles (the
-# HTML report works). Azimuth is tested on Windows only.
+# On a Mac: automatic segmentation runs with ONNX Runtime on the processor (slower than a graphics
+# card; AZIMUTH_SEG_PYTORCH=1: PyTorch on Apple silicon's graphics instead, experimental); the PDF
+# report needs a PDF engine the Windows package bundles (the HTML report works). Azimuth is tested
+# on Windows only.
 #
 # Environment overrides (all optional):
 #   AZIMUTH_REPO            only this repository (owner/name), instead of the two above
 #   AZIMUTH_TOKEN           token to use (not saved), instead of asking
 #   AZIMUTH_PRERELEASE      1: take the newest pre-release (beta) even when a stable one exists
 #   AZIMUTH_NO_SEGMENTATOR  1: skip DentalSegmentator (install later from the Extensions Manager)
+#   AZIMUTH_SEG             0: set up automatic segmentation at the first segmentation instead of now
+#   AZIMUTH_SEG_PYTORCH     1: PyTorch (Apple silicon's graphics) instead of ONNX Runtime on the processor
+#   AZIMUTH_SEG_RUNTIME     onnx-coreml (or another of AzimuthLib/segruntime.py's RUNTIMES): for testing
 #
 # Everything is inside main(), called on the last line, so a cut-off download runs nothing.
 
@@ -360,11 +364,38 @@ slicer_setup() {  # slicer_setup SLICER-EXE APP-DIR
     [ "$deps" = "ok" ] || warn "Python 套件沒裝好（${deps}）；第一次開 Azimuth 時會再問一次。"
     case "$segr" in
       "") ;;
-      installed) note "DentalSegmentator 已安裝；Mac 不能自動分割（改用閾值），可開啟在有顯示卡的電腦分割過的病例。" ;;
+      installed) note "DentalSegmentator 已安裝。" ;;
       already) note "DentalSegmentator 已安裝過。" ;;
       *) warn "DentalSegmentator 沒裝好（${segr}）；可之後在 Slicer 的 Extensions Manager 安裝。" ;;
     esac
   fi
+  rm -rf "$dir"
+}
+
+# ------------------------------------------------------------------ segmentation runtime and model
+# The choice is made by the installed Azimuth (AzimuthLib/segruntime.py), as in install.ps1. Never stops
+# the installation: Azimuth works without it (thresholds).
+seg_setup() {  # seg_setup SLICER-EXE APP-DIR
+  local lib="$2/slicer/Azimuth/AzimuthLib"
+  local python; python="$(dirname "$1")/../bin/PythonSlicer"
+  [ -f "$lib/segruntime.py" ] || { note "這個版本的 Azimuth 在 Mac 上用閾值分割，不必另外安裝套件。"; return 0; }
+  local flag=--no-pytorch; [ "${AZIMUTH_SEG_PYTORCH:-0}" = "1" ] && flag=--pytorch
+  local dir; dir="$(mktemp -d)"
+  say "安裝自動分割的套件（ONNX，約 50 MB；選 PyTorch 時約 1 GB）"
+  "$python" "$lib/segruntime.py" install "$flag" --json "$dir/r.json" || true
+  local status msg
+  status="$(js 'return data ? data.status : "";' "$dir/r.json")"
+  msg="$(js 'return data ? data.message : "";' "$dir/r.json")"
+  if [ "$status" != "ok" ]; then
+    warn "${msg:-自動分割的套件沒有裝好}；第一次自動分割時會再試一次。"
+    rm -rf "$dir"; return 0
+  fi
+  note "$msg"
+  say "下載分割模型並轉成這台電腦用的格式"
+  AZIMUTH_SETUP_RESULT="$dir/s.json" "$1" --no-splash --no-main-window --exit-after-startup \
+    --python-script "$lib/segsetup.py" </dev/null >/dev/null 2>&1 || true
+  local seg; seg="$(js 'return data ? data.segmentation : "";' "$dir/s.json")"
+  if [ "$seg" = "ok" ]; then note "自動分割已準備好。"; else warn "分割模型沒有裝好（${seg:-沒有完成}）；第一次自動分割時會再試一次。"; fi
   rm -rf "$dir"
 }
 
@@ -498,15 +529,18 @@ main() {
     rm -f "$zip"
   fi
 
-  # 4. Python packages, DentalSegmentator
+  # 4. Python packages, DentalSegmentator, the segmentation runtime and model
   slicer_setup "$slicer_exe" "$ROOT/versions/$v"
+  if [ "${AZIMUTH_NO_SEGMENTATOR:-0}" != "1" ] && [ "${AZIMUTH_SEG:-1}" != "0" ]; then
+    seg_setup "$slicer_exe" "$ROOT/versions/$v"
+  fi
 
   # 5. the app
   local app; app="$(make_app "$ROOT/versions/$v/slicer/Azimuth/Resources/Icons/Azimuth.png")"
   note "已建立 ${app}（可從 Launchpad 或 Spotlight 開啟，也可拖到 Dock）。"
 
   printf '\n\033[32m完成：Azimuth %s 與 3D Slicer %s 已安裝。從「應用程式」裡的 Azimuth 開啟。\033[0m\n' "$v" "$sv"
-  note "Azimuth 只在 Windows 上完整測試過；Mac 不能自動分割（改用閾值分出骨頭與牙齒，沒有下顎神經管），PDF 報表可能無法產生（HTML 報表可用）。"
+  note "Azimuth 只在 Windows 上完整測試過；Mac 上自動分割用處理器，會比較慢，PDF 報表可能無法產生（HTML 報表可用）。"
 }
 
 # AZIMUTH_INSTALLER_TEST=1: only define the functions (tests/test_installer.py sources this file)

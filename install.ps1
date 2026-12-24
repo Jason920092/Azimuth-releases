@@ -28,8 +28,12 @@
         AZIMUTH_PAUSE_ON_ERROR  1: wait for Enter before closing on an error; exit code 1 on any error
         AZIMUTH_PRERELEASE      1: take the newest pre-release (beta) even when a stable one exists
         AZIMUTH_NO_SEGMENTATOR  1: skip DentalSegmentator (install later from the Extensions Manager)
-        AZIMUTH_TORCH           1: install PyTorch, nnU-Net and the model now, 0: at the first
-                                segmentation; not set: asks (Azimuth-Setup.exe asks in its wizard)
+        AZIMUTH_SEG             1: install what automatic segmentation needs now (the runtime this
+                                computer's graphics card takes, and the model), 0: at the first
+                                segmentation; not set: asks (Azimuth-Setup.exe asks in its wizard).
+                                AZIMUTH_TORCH, its old name, is read too
+        AZIMUTH_SEG_PYTORCH     1: an older NVIDIA card (GTX 10 and before) gets PyTorch instead of
+                                DirectML (faster, 2–3 GB more); other cards are not affected
         AZIMUTH_NO_SHORTCUTS    1: no desktop / Start menu shortcuts
 #>
 
@@ -336,26 +340,34 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
         }
     }
 
-    # ------------------------------------------------------------------ PyTorch for this graphics card, nnU-Net, model
-    # The choice is made by the installed Azimuth (AzimuthLib/gpusetup.py), as in 「檢查並修復顯示卡分割」.
-    # Never stops the installation: Azimuth works without it.
-    function Install-Segmentation([string]$slicerExe, [string]$app) {
+    # ------------------------------------------------------------------ segmentation runtime, model
+    # The choice is made by the installed Azimuth (AzimuthLib/segruntime.py), as in 「檢查並修復顯示卡分割」:
+    # ONNX Runtime with CUDA (RTX), DirectML (older NVIDIA, AMD, Intel) or PyTorch (older NVIDIA, when
+    # chosen). Never stops the installation: Azimuth works without it.
+    function Install-Segmentation([string]$slicerExe, [string]$app, [bool]$pytorch) {
         $lib = Join-Path $app 'slicer\Azimuth\AzimuthLib'
-        $gpu = Join-Path $lib 'gpusetup.py'
+        $runtime = Join-Path $lib 'segruntime.py'
         $python = Join-Path (Split-Path $slicerExe) 'bin\PythonSlicer.exe'
-        if (-not (Test-Path -LiteralPath $gpu)) {  # a release from before gpusetup.py
-            Note '這個版本的 Azimuth 會在第一次自動分割時下載 PyTorch 與模型（較久）。'
-            return
-        }
+        $pyArgs = @("`"$runtime`"", 'install')
+        $what = '檢查顯示卡，安裝對應的分割套件（RTX 顯示卡約 1.3 GB，其他顯示卡約 50 MB；沒有可用的顯示卡時不下載）'
+        if (-not (Test-Path -LiteralPath $runtime)) {  # a release from before segruntime.py
+            $runtime = Join-Path $lib 'gpusetup.py'
+            $pyArgs = @("`"$runtime`"", 'install')
+            $what = '檢查顯示卡，安裝對應的 PyTorch（約 2–3 GB，請耐心等；沒有 NVIDIA 顯示卡時不下載）'
+            if (-not (Test-Path -LiteralPath $runtime)) {
+                Note '這個版本的 Azimuth 會在第一次自動分割時下載分割套件與模型（較久）。'
+                return
+            }
+        } elseif ($pytorch) { $pyArgs += '--pytorch' } else { $pyArgs += '--no-pytorch' }
         $result = Join-Path $env:TEMP ('azimuth-seg-' + [guid]::NewGuid().ToString('N') + '.json')
         try {
-            Say '檢查顯示卡，安裝對應的 PyTorch（約 2–3 GB，請耐心等；沒有 NVIDIA 顯示卡時不下載）'
+            Say $what
             # Start-Process, not &: the console stays pip's, so its download progress shows
-            Start-Process -FilePath $python -ArgumentList @("`"$gpu`"", 'install', '--json', "`"$result`"") -Wait -NoNewWindow
+            Start-Process -FilePath $python -ArgumentList ($pyArgs + @('--json', "`"$result`"")) -Wait -NoNewWindow
             if (-not (Test-Path -LiteralPath $result)) { throw '顯示卡檢查沒有完成' }
             $r = Get-Content -LiteralPath $result -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($r.gpu) { Note "顯示卡：$($r.gpu)（驅動程式 $($r.driver)）" }
-            if ($r.status -eq 'none') { Note $r.message; return }  # no NVIDIA card: nothing more to install
+            if ($r.gpu) { Note "顯示卡：$($r.gpu)$(if ($r.driver) { "（驅動程式 $($r.driver)）" })" }
+            if ($r.status -eq 'none') { Note $r.message; return }  # no usable card: thresholds, nothing more to install
             if ($r.status -eq 'ok') { Note $r.message }
             else {
                 Write-Warning $r.message
@@ -364,7 +376,7 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
             }
             Remove-Item -LiteralPath $result -Force
 
-            Say '安裝 nnU-Net 並下載分割模型'
+            Say '下載分割模型並轉成這台電腦用的格式'
             Note '約需幾分鐘，畫面上不會有視窗。'
             $env:AZIMUTH_SETUP_RESULT = $result
             Start-Process -FilePath $slicerExe -ArgumentList @('--no-splash', '--no-main-window', '--exit-after-startup',
@@ -461,13 +473,19 @@ namespace AzimuthInstall {
         Write-Host 'Azimuth — Implant Planning 安裝程式' -ForegroundColor White
         Write-Host ''
 
-        # PyTorch now or later: asked first, so the rest runs without anyone watching
-        $withTorch = $env:AZIMUTH_TORCH
-        if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { $withTorch = '0' }
-        if ($withTorch -notin @('0', '1')) {
-            Write-Host '自動分割牙齒、骨頭與下顎神經管需要 NVIDIA 顯示卡與 PyTorch（多下載約 2–3 GB；沒有這種顯示卡時會自動略過）。'
-            $answer = Read-Host '現在一起安裝嗎？直接按 Enter＝現在裝，輸入 N＝稍後（第一次自動分割時才下載）'
-            $withTorch = $(if ($answer -match '^\s*[nN]') { '0' } else { '1' })
+        # segmentation now or later (and PyTorch on an older NVIDIA card): asked first, so the rest runs
+        # without anyone watching
+        $withSeg = $env:AZIMUTH_SEG
+        if ($withSeg -notin @('0', '1')) { $withSeg = $env:AZIMUTH_TORCH }  # its old name
+        $withTorch = $env:AZIMUTH_SEG_PYTORCH -eq '1'
+        if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { $withSeg = '0' }
+        if ($withSeg -notin @('0', '1')) {
+            Write-Host '自動分割牙齒、骨頭與下顎神經管的套件，會依這台電腦的顯示卡選擇：'
+            Write-Host '  RTX 顯示卡用 CUDA（多下載約 1.3 GB），其他顯示卡用 DirectML（約 50 MB），另有分割模型約 230 MB；沒有可用的顯示卡時略過。'
+            Write-Host '  GTX 10 系列以前的舊 NVIDIA 顯示卡也可以改用 PyTorch：比 DirectML 快約 3 倍，但要多下載約 2.6 GB。'
+            $answer = Read-Host '直接按 Enter＝現在裝，輸入 P＝現在裝（舊 NVIDIA 顯示卡改用 PyTorch），輸入 N＝稍後（第一次自動分割時才下載）'
+            $withSeg = $(if ($answer -match '^\s*[nN]') { '0' } else { '1' })
+            $withTorch = $answer -match '^\s*[pP]'
         }
 
         # 1. find the release
@@ -538,7 +556,7 @@ namespace AzimuthInstall {
         # 4. Python packages, DentalSegmentator
         Invoke-SlicerSetup $slicerExe (Join-Path $Root "versions\$v")
 
-        if ($withTorch -eq '1') { Install-Segmentation $slicerExe (Join-Path $Root "versions\$v") }
+        if ($withSeg -eq '1') { Install-Segmentation $slicerExe (Join-Path $Root "versions\$v") $withTorch }
         elseif ($env:AZIMUTH_NO_SEGMENTATOR -ne '1') { Note '第一次自動分割時會再下載 PyTorch 與模型（較久）。' }
 
         # 5. shortcuts, token
