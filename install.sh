@@ -1,6 +1,6 @@
 #!/bin/bash
 # shellcheck disable=SC2016  # the JavaScript passed to js() is meant to stay unexpanded
-# EXPERIMENTAL: never run on a Mac yet (2026-12-19); keep the full output of the first try.
+# EXPERIMENTAL: first run on a Mac 2026-12-24 (0.8.0b6, a colleague's Mac); keep the full output of each try.
 # Azimuth installer for macOS: installs the tested 3D Slicer, the newest Azimuth release,
 # DentalSegmentator and Azimuth's Python packages, and an Azimuth app in ~/Applications.
 #
@@ -94,22 +94,71 @@ asset_field() {
   ' "$1" "$2" "$3" "$4"
 }
 
+file_size() { if [ -f "$1" ]; then wc -c <"$1" | tr -d ' '; else echo 0; fi; }
+mb() { echo $(( ($1 + 524288) / 1048576 )); }
+
+# fetch_resumable MODE URL OUT SIZE [CURL-ARG...]: download URL to OUT, carrying on from what OUT
+# already holds when the connection drops (also from an earlier run), with a progress bar on a
+# terminal. MODE range: an HTTP Range request (GitHub); MODE offset: ?offset=N (Slicer's download
+# server, a Girder server). SIZE: the expected bytes (0: unknown). Messages go to stderr (callers
+# print results on stdout). Returns 1 when it gave up; OUT keeps what was fetched, for the next run.
+FETCH_TRIES=8
+FETCH_WAIT=5
+FETCH_PROTO='=https'  # tests/test_installer.py: a local http server
+fetch_resumable() {
+  local mode="$1" url="$2" out="$3" size="$4" try=0 have u
+  shift 4
+  local progress=(-sS); if [ -t 2 ] && [ "$size" -gt 1048576 ]; then progress=(--progress-bar); fi
+  : >>"$out"
+  while :; do
+    have="$(file_size "$out")"
+    if [ "$size" -gt 0 ] && [ "$have" -gt "$size" ]; then : >"$out"; have=0; fi  # resume not honoured
+    if [ "$size" -gt 0 ] && [ "$have" -eq "$size" ]; then return 0; fi
+    u="$url"; local resume=()
+    if [ "$have" -gt 0 ]; then
+      case "$mode" in
+        offset) case "$url" in *\?*) u="$url&offset=$have" ;; *) u="$url?offset=$have" ;; esac ;;
+        *) resume=(-H "Range: bytes=$have-") ;;
+      esac
+    fi
+    # ${a[@]+"${a[@]}"}: an empty array is "unbound" under set -u in macOS's bash 3.2
+    if curl -fL --proto "$FETCH_PROTO" --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+        "${progress[@]}" "$@" ${resume[@]+"${resume[@]}"} "$u" >>"$out"; then
+      [ "$size" -gt 0 ] || return 0
+      [ "$(file_size "$out")" -lt "$size" ] || continue  # complete (or too long: start over)
+    fi
+    try=$((try + 1))
+    [ "$try" -lt "$FETCH_TRIES" ] || return 1
+    have="$(file_size "$out")"
+    if [ "$size" -gt 0 ]; then
+      printf '    連線中斷，%s 秒後接著下載（已下載 %s／%s MB，第 %s 次重試）\n' "$FETCH_WAIT" "$(mb "$have")" "$(mb "$size")" "$try" >&2
+    else
+      printf '    連線中斷，%s 秒後再試（第 %s 次重試）\n' "$FETCH_WAIT" "$try" >&2
+    fi
+    sleep "$FETCH_WAIT"
+  done
+}
+
 download_asset() {  # download_asset RELEASES VERSION NAME OUT TOKEN
-  local url
+  local url size
+  size="$(asset_field "$1" "$2" "$3" size)"; case "$size" in ''|*[!0-9]*) size=0 ;; esac
   if [ -n "$5" ]; then
     # API URL with the token; curl does not send it on to GitHub's file storage (another host)
     url="$(asset_field "$1" "$2" "$3" url)"
     [ -n "$url" ] || fail "發行版本缺少 $3"
-    curl -fsSL -H "Accept: application/octet-stream" -H "User-Agent: azimuth-installer" \
-      -H "Authorization: Bearer $5" -o "$4" "$url" || fail "下載 $3 失敗"
+    fetch_resumable range "$url" "$4" "$size" -H "Accept: application/octet-stream" \
+      -H "User-Agent: azimuth-installer" -H "Authorization: Bearer $5" \
+      || fail "下載 $3 沒有完成（網路不穩）；再執行一次安裝程式會接著下載"
   else
     url="$(asset_field "$1" "$2" "$3" browser_download_url)"
     [ -n "$url" ] || fail "發行版本缺少 $3"
-    curl -fsSL -H "User-Agent: azimuth-installer" -o "$4" "$url" || fail "下載 $3 失敗"
+    fetch_resumable range "$url" "$4" "$size" -H "User-Agent: azimuth-installer" \
+      || fail "下載 $3 沒有完成（網路不穩）；再執行一次安裝程式會接著下載"
   fi
 }
 
 sha256() { /usr/bin/shasum -a 256 "$1" | cut -d' ' -f1; }
+sha512() { /usr/bin/shasum -a 512 "$1" | cut -d' ' -f1; }
 
 saved_token() {
   [ -f "$SETTINGS" ] || return 0
@@ -149,6 +198,30 @@ move_cases_out() {  # move_cases_out VERSION-DIR: fails when one cannot be moved
   done < <(find "$1/cases" -mindepth 1 -maxdepth 1 -print0)
 }
 
+CR="$(printf '\r')"
+BOM="$(printf '\357\273\277')"
+
+# check_manifest DIR: every file in DIR/MANIFEST.sha256 ("<sha256>  <path>" per line) is there and
+# matches; else prints the first that does not and returns 1. Takes a list written on Windows too:
+# CRLF line ends, a UTF-8 BOM, upper-case digests, no newline after the last line (0.8.0b6 and
+# earlier were packaged on Windows with CRLF; tools/build_release.py now writes LF).
+check_manifest() {
+  local line digest rel n=0
+  [ -f "$1/MANIFEST.sha256" ] || { printf '%s' MANIFEST.sha256; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="${line%"$CR"}"
+    [ "$n" -gt 1 ] || line="${line#"$BOM"}"
+    [ -n "$line" ] || continue
+    digest="${line%%  *}"; rel="${line#*  }"
+    case "$digest" in *[A-F]*) digest="$(printf '%s' "$digest" | tr 'A-F' 'a-f')" ;; esac
+    if [ "$rel" = "$line" ] || [ ! -f "$1/$rel" ] || [ "$(sha256 "$1/$rel")" != "$digest" ]; then
+      printf '%s' "$rel"; return 1
+    fi
+  done <"$1/MANIFEST.sha256"
+  [ "$n" -gt 0 ] || { printf '%s' MANIFEST.sha256; return 1; }
+}
+
 install_package() {  # install_package ZIP VERSION
   local zip="$1" v="$2" versions="$ROOT/versions" partial unpack
   partial="$versions/$v.partial"
@@ -161,15 +234,9 @@ install_package() {  # install_package ZIP VERSION
   /usr/bin/ditto -x -k "$zip" "$unpack" || { rm -rf "$unpack"; fail "解壓縮失敗"; }
   mv "$unpack/Azimuth" "$partial"; rm -rf "$unpack"
   say "驗證每個檔案"
-  local digest rel
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    digest="${line%%  *}"; rel="${line#*  }"
-    if [ ! -f "$partial/$rel" ] || [ "$(sha256 "$partial/$rel")" != "$digest" ]; then
-      rm -rf "$partial"; fail "安裝包檔案驗證失敗：$rel"
-    fi
-  done <"$partial/MANIFEST.sha256"
-  local built; built="$(head -n1 "$partial/VERSION")"; built="${built%%+*}"
+  local bad
+  bad="$(check_manifest "$partial")" || { rm -rf "$partial"; fail "安裝包檔案驗證失敗：$bad"; }
+  local built; built="$(head -n1 "$partial/VERSION")"; built="${built%"$CR"}"; built="${built%%+*}"
   [ "$built" = "$v" ] || { rm -rf "$partial"; fail "安裝包內的版本 $built 與發行資訊 $v 不符"; }
   if [ -d "$versions/$v" ]; then
     move_cases_out "$versions/$v" || { rm -rf "$partial"; fail "$versions/$v 裡有病例搬不出來，未安裝"; }
@@ -183,13 +250,56 @@ install_package() {  # install_package ZIP VERSION
 }
 
 # ------------------------------------------------------------------ 3D Slicer (official installer)
+# The official installer downloads Slicer (about 450 MB) in one go: a dropped connection starts it over.
+# So the disk image is fetched here first, resumable, into the cache the official installer reuses when
+# the SHA-512 matches (download_verified() in https://download.slicer.org/install.sh:
+# ${XDG_CACHE_HOME:-~/.cache}/slicer-installer/Slicer-<version>-macosx.dmg). Its item lookup is the
+# same as there. When anything here is not as expected, the official installer downloads it itself.
+SLICER_DOWNLOAD="https://download.slicer.org/download"
+SLICER_PACKAGES="https://slicer-packages.kitware.com/api/v1"
+
+predownload_slicer() {  # predownload_slicer VERSION
+  local redir id meta fields sha ver size cache part
+  redir="$(curl -sS --proto '=https' --connect-timeout 30 --retry 3 -o /dev/null -w '%{redirect_url}' \
+    "$SLICER_DOWNLOAD?os=macosx&stability=release&version=$1" 2>/dev/null || true)"
+  case "$redir" in */bitstream/*) id="$(basename "$redir")" ;; *) return 0 ;; esac
+  meta="$TMP_DIR/slicer-item.json"
+  curl -fsS --proto '=https' --connect-timeout 30 --retry 3 -o "$meta" "$SLICER_PACKAGES/item/$id" 2>/dev/null || return 0
+  fields="$(js '
+    const f = k => String((data && data.meta && data.meta[k]) || (data && data[k]) || "");
+    return [f("sha512").toLowerCase(), f("version"), f("size")].join("\t");
+  ' "$meta")" || return 0
+  sha="$(printf '%s' "$fields" | cut -f1)"; ver="$(printf '%s' "$fields" | cut -f2)"; size="$(printf '%s' "$fields" | cut -f3)"
+  case "$sha" in *[!0-9a-f]*|'') return 0 ;; esac
+  [ "${#sha}" -eq 128 ] && [ "$ver" = "$1" ] || return 0
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+  cache="${XDG_CACHE_HOME:-$HOME/.cache}/slicer-installer"
+  mkdir -p "$cache" 2>/dev/null || return 0
+  cache="$cache/Slicer-$ver-macosx.dmg"; part="$cache.part"
+  if [ -f "$cache" ] && [ "$(sha512 "$cache")" = "$sha" ]; then return 0; fi
+  if [ "$size" -gt 0 ]; then
+    say "下載 3D Slicer ${1}（約 $(mb "$size") MB；斷線會自動接著下載）" >&2
+  else
+    say "下載 3D Slicer ${1}（約 450 MB；斷線會自動接著下載）" >&2
+  fi
+  [ "$(file_size "$part")" -eq 0 ] || note "接著上次已下載的 $(mb "$(file_size "$part")") MB" >&2
+  fetch_resumable offset "$SLICER_PACKAGES/item/$id/download" "$part" "$size" \
+    || fail "3D Slicer 下載沒有完成（網路不穩）；再執行一次安裝程式會接著下載"
+  if [ "$(sha512 "$part")" = "$sha" ]; then
+    mv -f "$part" "$cache"
+  else
+    rm -f "$part"; warn "3D Slicer 下載檔的 SHA-512 不符，改由官方安裝程式重新下載。"
+  fi
+}
+
 install_slicer() {  # install_slicer VERSION: prints the Slicer executable
   local dir="$APPS/3D Slicer $1" exe
   exe="$dir/Slicer.app/Contents/MacOS/Slicer"
   if [ -x "$exe" ]; then say "3D Slicer $1 已安裝" >&2; printf '%s' "$exe"; return; fi
-  say "下載並安裝 3D Slicer $1（官方安裝程式，約 300 MB，會核對 SHA-512）" >&2
+  predownload_slicer "$1"
+  say "安裝 3D Slicer ${1}（官方安裝程式，會核對 SHA-512）" >&2
   local script; script="$(mktemp)"
-  curl -fsSL -o "$script" "$SLICER_INSTALLER" || fail "下載 Slicer 官方安裝程式失敗"
+  curl -fsSL --retry 3 -o "$script" "$SLICER_INSTALLER" || fail "下載 Slicer 官方安裝程式失敗"
   SLICER_VERSION="$1" SLICER_INSTALL_DIR="$dir" SLICER_NONINTERACTIVE=1 SLICER_IF_EXISTING=reinstall \
     sh "$script" </dev/null >&2 || { rm -f "$script"; fail "3D Slicer 官方安裝程式失敗"; }
   rm -f "$script"
@@ -247,12 +357,12 @@ slicer_setup() {  # slicer_setup SLICER-EXE APP-DIR
     local deps segr
     deps="$(js 'return data.deps || "";' "$dir/result.json")"
     segr="$(js 'return data.segmentator || "";' "$dir/result.json")"
-    [ "$deps" = "ok" ] || warn "Python 套件沒裝好（$deps）；第一次開 Azimuth 時會再問一次。"
+    [ "$deps" = "ok" ] || warn "Python 套件沒裝好（${deps}）；第一次開 Azimuth 時會再問一次。"
     case "$segr" in
       "") ;;
-      installed) note "DentalSegmentator 已安裝；Mac 沒有 NVIDIA 顯示卡，不能自動分割，請改用閾值，或開啟在有顯示卡的電腦分割過的病例。" ;;
+      installed) note "DentalSegmentator 已安裝；Mac 不能自動分割（改用閾值），可開啟在有顯示卡的電腦分割過的病例。" ;;
       already) note "DentalSegmentator 已安裝過。" ;;
-      *) warn "DentalSegmentator 沒裝好（$segr）；可之後在 Slicer 的 Extensions Manager 安裝。" ;;
+      *) warn "DentalSegmentator 沒裝好（${segr}）；可之後在 Slicer 的 Extensions Manager 安裝。" ;;
     esac
   fi
   rm -rf "$dir"
@@ -286,10 +396,10 @@ ROOT="$HOME/.local/share/Azimuth"
 alert() { /usr/bin/osascript -e "display alert \"Azimuth\" message \"$1\" as critical" >/dev/null; exit 1; }
 v="$(tr -d '[:space:]' <"$ROOT/current.txt" 2>/dev/null)" || alert "找不到已安裝的 Azimuth，請重新執行安裝程式。"
 APP="$ROOT/versions/$v"
-[ -f "$APP/slicer/Azimuth/Azimuth.py" ] || alert "找不到 Azimuth $v，請重新執行安裝程式。"
+[ -f "$APP/slicer/Azimuth/Azimuth.py" ] || alert "找不到 Azimuth ${v}，請重新執行安裝程式。"
 sv="$(tr -d '[:space:]' <"$APP/slicer/slicer-version.txt")"
 SLICER="$HOME/Applications/3D Slicer $sv/Slicer.app/Contents/MacOS/Slicer"
-[ -x "$SLICER" ] || alert "找不到 3D Slicer $sv（應在 ~/Applications/3D Slicer $sv），請重新執行安裝程式。"
+[ -x "$SLICER" ] || alert "找不到 3D Slicer ${sv}（應在 ~/Applications/3D Slicer ${sv}），請重新執行安裝程式。"
 export AZIMUTH_APP=1
 exec "$SLICER" --no-splash --additional-module-paths "$APP/slicer/Azimuth" \
   --python-code "from AzimuthLib.ui.startup import enter_app; enter_app()" "$@"
@@ -306,7 +416,7 @@ main() {
   for t in curl osascript ditto unzip shasum hdiutil; do
     command -v "$t" >/dev/null 2>&1 || fail "缺少系統工具 $t"
   done
-  printf '\nAzimuth — Implant Planning 安裝程式（Mac，實驗性：尚未在 Mac 上測試過）\n\n'
+  printf '\nAzimuth — Implant Planning 安裝程式（Mac，實驗性）\n\n'
 
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
@@ -333,21 +443,24 @@ main() {
           code="$(gh_get "$API/repos/$repo/releases?per_page=30" "$releases" "$token")"
         fi
         [ "$code" = 200 ] || fail "GitHub 拒絕存取：token 無效、過期，或沒有這個 repo 的讀取權限。"
+        if [ "$new_token" = 1 ]; then  # saved as soon as GitHub takes it: a later failure needs no new paste
+          save_token "$token"; note "token 有效，已存好（只有這個使用者能讀）；之後重新安裝與開啟時的更新檢查都會用它。"
+        fi
         ;;
-      *) fail "連不到 GitHub（HTTP $code）：請確認網路" ;;
+      *) fail "連不到 GitHub（HTTP ${code}）：請確認網路" ;;
     esac
     pick="$(pick_release "$releases")"
     [ -n "$pick" ] && break
   done
   [ -n "$pick" ] || fail "還沒有可安裝的 Azimuth 發行版本（GitHub Releases 是空的）。"
   local v pre; v="$(printf '%s' "$pick" | cut -f1)"; pre="$(printf '%s' "$pick" | cut -f2)"
-  if [ "$pre" = 1 ]; then note "Azimuth $v（beta），來自 $repo"; else note "Azimuth $v，來自 $repo"; fi
+  if [ "$pre" = 1 ]; then note "Azimuth ${v}（beta），來自 $repo"; else note "Azimuth ${v}，來自 $repo"; fi
 
   local info="$tmp/Azimuth-$v.json"
   download_asset "$releases" "$v" "Azimuth-$v.json" "$info" "$token"
   local iv sv zipname zipsha zipsize
   iv="$(js 'return data.version || "";' "$info")"
-  [ "$iv" = "$v" ] || fail "版本資訊檔與版號不符（$iv ≠ $v）"
+  [ "$iv" = "$v" ] || fail "版本資訊檔與版號不符（$iv ≠ ${v}）"
   sv="$(js 'return data.slicer || "";' "$info")"
   zipname="$(js 'return data.zip || "";' "$info")"
   zipsha="$(js 'return (data.sha256 || "").toLowerCase();' "$info")"
@@ -355,6 +468,10 @@ main() {
 
   # 2. 3D Slicer
   local slicer_exe; slicer_exe="$(install_slicer "$sv")"
+  if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+    note "這台是 Apple 晶片的 Mac：3D Slicer ${sv} 只有 Intel 版，透過 Rosetta 執行。macOS 若跳出「需要更新 App」"
+    note "（含有在 macOS 28 無法開啟的組件），就是這個原因，現在不影響使用；等 Slicer 有 Apple 晶片的正式版，Azimuth 會改用。"
+  fi
 
   # 3. Azimuth (kept when this version is already installed and intact)
   local cur=""
@@ -362,25 +479,35 @@ main() {
   if [ "$cur" = "$v" ] && [ -f "$ROOT/versions/$v/MANIFEST.sha256" ]; then
     say "Azimuth $v 已安裝"
   else
-    say "下載 Azimuth $v（$zipsize MB）"
-    local zip="$tmp/$zipname"
+    case "$zipname" in ''|*/*|.*) fail "發行資訊的檔名不正確：$zipname" ;; esac
+    # kept in a cache between runs, so a dropped download carries on next time; removed once installed
+    local zipdir="${XDG_CACHE_HOME:-$HOME/.cache}/azimuth-installer"
+    mkdir -p "$zipdir" || fail "無法建立 $zipdir"
+    local zip="$zipdir/$zipname"
+    say "下載 Azimuth ${v}（${zipsize} MB；斷線會自動接著下載）"
+    [ "$(file_size "$zip")" -eq 0 ] || note "接著上次已下載的 $(mb "$(file_size "$zip")") MB"
     download_asset "$releases" "$v" "$zipname" "$zip" "$token"
     say "驗證下載檔"
-    [ "$(sha256 "$zip")" = "$zipsha" ] || fail "下載檔的 SHA-256 與發行資訊不符：檔案損毀或被更改，未安裝"
+    if [ "$(sha256 "$zip")" != "$zipsha" ]; then  # a partial file from another build of the same name
+      rm -f "$zip"; note "下載檔不完整，重新下載"
+      download_asset "$releases" "$v" "$zipname" "$zip" "$token"
+      [ "$(sha256 "$zip")" = "$zipsha" ] || { rm -f "$zip"; fail "下載檔的 SHA-256 與發行資訊不符：檔案損毀或被更改，未安裝"; }
+    fi
     say "安裝到 $ROOT"
     install_package "$zip" "$v"
+    rm -f "$zip"
   fi
 
   # 4. Python packages, DentalSegmentator
   slicer_setup "$slicer_exe" "$ROOT/versions/$v"
 
-  # 5. the app, token
+  # 5. the app
   local app; app="$(make_app "$ROOT/versions/$v/slicer/Azimuth/Resources/Icons/Azimuth.png")"
-  note "已建立 $app（可從 Launchpad 或 Spotlight 開啟，也可拖到 Dock）。"
-  if [ "$new_token" = 1 ] && [ -n "$token" ]; then save_token "$token"; note "已把 token 存好（只有這個使用者能讀），之後開啟時的更新檢查會用它。"; fi
+  note "已建立 ${app}（可從 Launchpad 或 Spotlight 開啟，也可拖到 Dock）。"
 
   printf '\n\033[32m完成：Azimuth %s 與 3D Slicer %s 已安裝。從「應用程式」裡的 Azimuth 開啟。\033[0m\n' "$v" "$sv"
-  note "Azimuth 只在 Windows 上完整測試過；Mac 上自動分割會很慢，PDF 報表可能無法產生（HTML 報表可用）。"
+  note "Azimuth 只在 Windows 上完整測試過；Mac 不能自動分割（改用閾值分出骨頭與牙齒，沒有下顎神經管），PDF 報表可能無法產生（HTML 報表可用）。"
 }
 
-main "$@"
+# AZIMUTH_INSTALLER_TEST=1: only define the functions (tests/test_installer.py sources this file)
+[ "${AZIMUTH_INSTALLER_TEST:-}" = 1 ] || main "$@"

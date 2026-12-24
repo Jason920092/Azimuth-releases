@@ -61,7 +61,7 @@
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$f = Join-Path $env:TEMP 'azimuth-install.ps1'; iwr -useb https://raw.githubusercontent.com/Jason920092/Azimuth-releases/main/install.ps1 -OutFile $f; & $f"
 ```
 
-### Mac（實驗性，尚未在 Mac 上測試過）
+### Mac（實驗性）
 
 打開「終端機」，貼上這一行後按 return，然後照畫面指示貼上 token：
 
@@ -69,7 +69,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$f = Join-Path $env:TEMP
 curl -fsSL https://raw.githubusercontent.com/Jason920092/Azimuth-releases/main/install.sh | bash
 ```
 
-裝好後，從「應用程式」裡的 **Azimuth** 開啟。Mac 沒有 NVIDIA 顯示卡，會自動改用閾值分出骨頭和牙齒；PDF 報表可能無法產生（HTML 報表可以）。第一次試裝時，請把終端機上的文字全部留下來，出問題時才好修。
+裝好後，從「應用程式」裡的 **Azimuth** 開啟。Mac 沒有 NVIDIA 顯示卡，會自動改用閾值分出骨頭和牙齒；PDF 報表可能無法產生（HTML 報表可以）。Apple 晶片的 Mac 上，3D Slicer 5.12 是 Intel 版、透過 Rosetta 執行，macOS 可能跳出「需要更新 App」的提示，現在不影響使用。下載中斷時再執行一次同一行指令，會接著下載。第一次試裝時，請把終端機上的文字全部留下來，出問題時才好修。
 
 ## 7. 這裡的檔案
 
