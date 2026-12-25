@@ -28,12 +28,13 @@
         AZIMUTH_PAUSE_ON_ERROR  1: wait for Enter before closing on an error; exit code 1 on any error
         AZIMUTH_PRERELEASE      1: take the newest pre-release (beta) even when a stable one exists
         AZIMUTH_NO_SEGMENTATOR  1: skip DentalSegmentator (install later from the Extensions Manager)
-        AZIMUTH_SEG             1: install what automatic segmentation needs now (the runtime this
-                                computer's graphics card takes, and the model), 0: at the first
-                                segmentation; not set: asks (Azimuth-Setup.exe asks in its wizard).
-                                AZIMUTH_TORCH, its old name, is read too
-        AZIMUTH_SEG_PYTORCH     1: an older NVIDIA card (GTX 10 and before) gets PyTorch instead of
-                                DirectML (faster, 2–3 GB more); other cards are not affected
+        AZIMUTH_SEG_CHOICE      how this computer segments: threshold, onnx or pytorch; keep: as chosen
+                                before. Not set: as chosen before, or asks (Azimuth-Setup.exe asks in its
+                                wizard)
+        AZIMUTH_SEG_OPTIONS     a file: write what the wizard shows about the three choices there, and
+                                install nothing (Azimuth-Setup.exe)
+        AZIMUTH_SEG             0: do not ask and set nothing up now. 1 with AZIMUTH_SEG_PYTORCH 0 / 1: the
+                                older names of onnx / pytorch (AZIMUTH_TORCH is read too)
         AZIMUTH_NO_SHORTCUTS    1: no desktop / Start menu shortcuts
 #>
 
@@ -340,16 +341,140 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
         }
     }
 
+    # ------------------------------------------------------------------ the three ways to segment
+    # BEGIN seg-options (run by tests/test_installer.py). Shown before Azimuth is there, so the texts are a
+    # copy of AzimuthLib/segoptions.py, and the detection a short form of segruntime.py's: it only marks the
+    # suggestion and greys PyTorch out. The installed segruntime.py decides how the choice runs.
+    $SegOptions = @(
+        @{ choice = 'threshold'; title = '閾值（不用 AI）'
+           hardware = '任何電腦都可以'
+           download = '不必另外下載'
+           pros = '很快，舊電腦也能用'
+           cons = '下顎神經管要自己描；牙根會算在骨頭裡；金屬多的時候輪廓容易不準' }
+        @{ choice = 'onnx'; title = 'ONNX（一般 AI）'
+           hardware = '記憶體 16 GB 以上；RTX 顯示卡最快，沒有獨立顯示卡時用處理器'
+           download = 'RTX、GTX 16 系列約 1.5 GB，其他電腦約 280 MB'
+           pros = '自動分出牙齒、骨頭與下顎神經管；大多數電腦都能用'
+           cons = '沒有獨立顯示卡時較慢，估計一次約 10 分鐘或更久；記憶體不夠時可能跑不完' }
+        @{ choice = 'pytorch'; title = 'PyTorch（舊 NVIDIA 顯示卡加速）'
+           hardware = 'GTX 10 系列等較舊的 NVIDIA 顯示卡；記憶體 16 GB 以上'
+           download = '約 2.8 GB，安裝後約占 5 GB'
+           pros = '自動分出的部位和 ONNX 相同；在舊 NVIDIA 顯示卡上快約 3 倍（GTX 1050 Ti 約 1 分鐘，ONNX 約 4 分鐘）'
+           cons = '下載和占用的空間最大；只適合較舊的 NVIDIA 顯示卡' }
+    )
+
+    # The newest NVIDIA card nvidia-smi reports (name, driver, compute capability), or $null
+    function Get-NvidiaCard {
+        $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+        if (-not $smi) { return $null }
+        try {
+            $lines = @(& $smi.Source '--query-gpu=name,driver_version,compute_cap' '--format=csv,noheader' 2>$null)
+        } catch { return $null }
+        $cards = @(foreach ($line in $lines) {
+            $f = @("$line" -split ',' | ForEach-Object { $_.Trim() })
+            if ($f.Count -ge 3 -and $f[1] -match '^\d+(\.\d+)+$') {
+                $cap = $(if ($f[2] -match '^\d+\.\d+$') { [version]$f[2] } else { [version]'99.0' })  # unknown: a current card
+                [pscustomobject]@{ name = $f[0]; driver = [version]$f[1]; cap = $cap }
+            }
+        })
+        return $cards | Sort-Object cap -Descending | Select-Object -First 1
+    }
+
+    # Why PyTorch cannot be picked with this card; '' when it can (segoptions.pytorch_reason)
+    function Get-PyTorchReason($card) {
+        if (-not $card) { return '沒有偵測到 NVIDIA 顯示卡（或驅動程式沒有裝好）' }
+        if ($card.cap -lt [version]'5.0') { return "$($card.name) 太舊，PyTorch 不再支援" }
+        if ($card.cap -ge [version]'7.5') { return "$($card.name) 用 ONNX 就有 NVIDIA 加速，不需要 PyTorch" }
+        if ($card.driver -lt [version]'528.33') { return "$($card.name) 的驅動程式太舊，要先更新" }
+        return ''
+    }
+
+    function Get-RamGb { try { return (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB } catch { return $null } }
+
+    # The options for this computer: the texts above, with caption, off (the reason) and note
+    function Get-SegOptions($card, $ramGb) {
+        $low = $null -ne $ramGb -and $ramGb -lt 15  # "16 GB": Windows reports a little less
+        $suggested = $(if ($low) { 'threshold' } else { 'onnx' })
+        foreach ($o in $SegOptions) {
+            $off = $(if ($o.choice -eq 'pytorch') { Get-PyTorchReason $card } else { '' })
+            $marks = @(if ($o.choice -eq $suggested) { '建議' }; if ($off) { '不能選' })
+            $caption = $o.title + $(if ($marks) { "（$($marks -join '、')）" })
+            $lines = @("建議硬體：$($o.hardware)", "下載：$($o.download)", "優點：$($o.pros)", "缺點：$($o.cons)")
+            if ($off) { $lines += "不能選的原因：$off" }
+            elseif ($low -and $o.choice -ne 'threshold') {
+                $lines += "注意：這台電腦的記憶體約 $([math]::Round($ramGb)) GB，可能很慢或跑不完"
+            }
+            [pscustomobject]@{ choice = $o.choice; caption = $caption; off = $off; lines = $lines; suggested = $o.choice -eq $suggested }
+        }
+    }
+    # END seg-options
+
+    # The way chosen before on this computer ('' when never asked): an update does not ask again
+    function Get-SavedSegChoice {
+        $file = Join-Path $env:USERPROFILE '.azimuth\segmentation.json'
+        if (-not (Test-Path -LiteralPath $file)) { return '' }
+        try {
+            $s = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($s.PSObject.Properties['choice']) { return [string]$s.choice }
+            if ($s.runtime -and $s.runtime -ne 'none') { return 'keep' }  # from 0.8.0b7: AI installed already
+        } catch { }
+        return ''
+    }
+
+    # For the wizard (azimuth-setup.iss): one "key=value" per line, read before anything is installed
+    function Write-SegOptions([string]$file) {
+        $out = @("saved=$(Get-SavedSegChoice)")
+        foreach ($o in Get-SegOptions (Get-NvidiaCard) (Get-RamGb)) {
+            $out += "option=$($o.caption)"
+            $out += "off=$(if ($o.off) { 1 } else { 0 })"
+            $out += "suggested=$(if ($o.suggested) { 1 } else { 0 })"
+            foreach ($line in $o.lines) { $out += "line=$line" }
+        }
+        [IO.File]::WriteAllLines($file, [string[]]$out, (New-Object Text.UTF8Encoding $true))
+    }
+
+    function Read-SegChoice {
+        $options = @(Get-SegOptions (Get-NvidiaCard) (Get-RamGb))
+        Write-Host '這台電腦要怎麼從 CBCT 分出牙齒與骨頭？（之後可以在 Azimuth 的「設定 → 分割方式」更改）'
+        for ($i = 0; $i -lt $options.Count; $i++) {
+            Write-Host "  $($i + 1). $($options[$i].caption)" -ForegroundColor White
+            foreach ($line in $options[$i].lines) { Write-Host "       $line" }
+        }
+        $default = @($options | Where-Object { $_.suggested })[0].choice
+        while ($true) {
+            $answer = (Read-Host '輸入 1、2 或 3；直接按 Enter＝建議的那一項').Trim()
+            if (-not $answer) { return $default }
+            if ($answer -match '^[1-3]$' -and -not $options[[int]$answer - 1].off) { return $options[[int]$answer - 1].choice }
+            Write-Host '這一項不能選，請再輸入一次。' -ForegroundColor Yellow
+        }
+    }
+
+    # threshold, onnx, pytorch, keep (as before) or '' (nothing now)
+    function Get-SegChoice {
+        if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { return '' }
+        if ($env:AZIMUTH_SEG_CHOICE -in @('threshold', 'onnx', 'pytorch', 'keep')) { return $env:AZIMUTH_SEG_CHOICE }
+        $old = $(if ($env:AZIMUTH_SEG -in @('0', '1')) { $env:AZIMUTH_SEG } else { $env:AZIMUTH_TORCH })
+        if ($old -eq '0') { return '' }
+        if ($old -eq '1') { return $(if ($env:AZIMUTH_SEG_PYTORCH -eq '1') { 'pytorch' } else { 'onnx' }) }
+        if (Get-SavedSegChoice) { return 'keep' }
+        return Read-SegChoice
+    }
+
     # ------------------------------------------------------------------ segmentation runtime, model
-    # The choice is made by the installed Azimuth (AzimuthLib/segruntime.py), as in 「檢查並修復顯示卡分割」:
-    # ONNX Runtime with CUDA (RTX), DirectML (older NVIDIA, AMD, Intel) or PyTorch (older NVIDIA, when
-    # chosen). Never stops the installation: Azimuth works without it.
-    function Install-Segmentation([string]$slicerExe, [string]$app, [bool]$pytorch) {
+    # How the choice runs is decided by the installed Azimuth (AzimuthLib/segruntime.py), as in
+    # 「分割方式」. Never stops the installation: Azimuth works without it.
+    function Install-Segmentation([string]$slicerExe, [string]$app, [string]$choice) {
         $lib = Join-Path $app 'slicer\Azimuth\AzimuthLib'
         $runtime = Join-Path $lib 'segruntime.py'
         $python = Join-Path (Split-Path $slicerExe) 'bin\PythonSlicer.exe'
         $pyArgs = @("`"$runtime`"", 'install')
-        $what = '檢查顯示卡，安裝對應的分割套件（RTX 顯示卡約 1.3 GB，其他顯示卡約 50 MB；沒有可用的顯示卡時不下載）'
+        $what = $(if ($choice -eq 'threshold') { '設定用閾值分割' } else { '安裝分割套件（大小看選的方式與顯示卡；已經有的不重複下載）' })
+        # a release from before the three choices does not know --choice, nor a computer set to thresholds
+        $knows = (Test-Path -LiteralPath $runtime) -and (Select-String -LiteralPath $runtime -Pattern '--choice' -SimpleMatch -Quiet)
+        if ($choice -eq 'threshold' -and -not $knows) {
+            Note '沒有安裝 AI 分割套件。這個版本的 Azimuth 還沒有「分割方式」設定，按自動分割時仍會下載。'
+            return
+        }
         if (-not (Test-Path -LiteralPath $runtime)) {  # a release from before segruntime.py
             $runtime = Join-Path $lib 'gpusetup.py'
             $pyArgs = @("`"$runtime`"", 'install')
@@ -358,7 +483,10 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
                 Note '這個版本的 Azimuth 會在第一次自動分割時下載分割套件與模型（較久）。'
                 return
             }
-        } elseif ($pytorch) { $pyArgs += '--pytorch' } else { $pyArgs += '--no-pytorch' }
+        } elseif ($choice -ne 'keep') {
+            if ($knows) { $pyArgs += @('--choice', $choice) }
+            elseif ($choice -eq 'pytorch') { $pyArgs += '--pytorch' } else { $pyArgs += '--no-pytorch' }
+        }
         $result = Join-Path $env:TEMP ('azimuth-seg-' + [guid]::NewGuid().ToString('N') + '.json')
         try {
             Say $what
@@ -367,11 +495,11 @@ with open(os.environ["AZIMUTH_SETUP_RESULT"], "w", encoding="utf-8") as f:
             if (-not (Test-Path -LiteralPath $result)) { throw '顯示卡檢查沒有完成' }
             $r = Get-Content -LiteralPath $result -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($r.gpu) { Note "顯示卡：$($r.gpu)$(if ($r.driver) { "（驅動程式 $($r.driver)）" })" }
-            if ($r.status -eq 'none') { Note $r.message; return }  # no usable card: thresholds, nothing more to install
+            if ($r.status -eq 'none') { Note $r.message; return }  # thresholds: nothing more to install
             if ($r.status -eq 'ok') { Note $r.message }
             else {
                 Write-Warning $r.message
-                Note '處理好後，在 Azimuth 的「影像確認 → 牙齒、骨與神經管分割」按「檢查並修復顯示卡分割」，或再執行一次安裝程式。'
+                Note '處理好後，在 Azimuth 的「影像確認 → 牙齒、骨與神經管分割」按「檢查並修復分割」，或再執行一次安裝程式。'
                 return
             }
             Remove-Item -LiteralPath $result -Force
@@ -469,24 +597,13 @@ namespace AzimuthInstall {
     # ------------------------------------------------------------------ main
     try {
         if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) { throw '這個安裝程式只支援 64 位元 Windows；Mac 請用 install.sh。' }
+        if ($env:AZIMUTH_SEG_OPTIONS) { Write-SegOptions $env:AZIMUTH_SEG_OPTIONS; return }
         Write-Host ''
         Write-Host 'Azimuth — Implant Planning 安裝程式' -ForegroundColor White
         Write-Host ''
 
-        # segmentation now or later (and PyTorch on an older NVIDIA card): asked first, so the rest runs
-        # without anyone watching
-        $withSeg = $env:AZIMUTH_SEG
-        if ($withSeg -notin @('0', '1')) { $withSeg = $env:AZIMUTH_TORCH }  # its old name
-        $withTorch = $env:AZIMUTH_SEG_PYTORCH -eq '1'
-        if ($env:AZIMUTH_NO_SEGMENTATOR -eq '1') { $withSeg = '0' }
-        if ($withSeg -notin @('0', '1')) {
-            Write-Host '自動分割牙齒、骨頭與下顎神經管的套件，會依這台電腦的顯示卡選擇：'
-            Write-Host '  RTX 顯示卡用 CUDA（多下載約 1.3 GB），其他顯示卡用 DirectML（約 50 MB），另有分割模型約 230 MB；沒有可用的顯示卡時略過。'
-            Write-Host '  GTX 10 系列以前的舊 NVIDIA 顯示卡也可以改用 PyTorch：比 DirectML 快約 3 倍，但要多下載約 2.6 GB。'
-            $answer = Read-Host '直接按 Enter＝現在裝，輸入 P＝現在裝（舊 NVIDIA 顯示卡改用 PyTorch），輸入 N＝稍後（第一次自動分割時才下載）'
-            $withSeg = $(if ($answer -match '^\s*[nN]') { '0' } else { '1' })
-            $withTorch = $answer -match '^\s*[pP]'
-        }
+        # how to segment: asked first, so the rest runs without anyone watching
+        $segChoice = Get-SegChoice
 
         # 1. find the release
         Say '尋找最新版 Azimuth'
@@ -556,8 +673,8 @@ namespace AzimuthInstall {
         # 4. Python packages, DentalSegmentator
         Invoke-SlicerSetup $slicerExe (Join-Path $Root "versions\$v")
 
-        if ($withSeg -eq '1') { Install-Segmentation $slicerExe (Join-Path $Root "versions\$v") $withTorch }
-        elseif ($env:AZIMUTH_NO_SEGMENTATOR -ne '1') { Note '第一次自動分割時會再下載 PyTorch 與模型（較久）。' }
+        if ($segChoice) { Install-Segmentation $slicerExe (Join-Path $Root "versions\$v") $segChoice }
+        elseif ($env:AZIMUTH_NO_SEGMENTATOR -ne '1') { Note '還沒有設定分割方式：可在 Azimuth 的「設定 → 分割方式」選擇。' }
 
         # 5. shortcuts, token
         $launcher = Join-Path $Root 'Azimuth.exe'
